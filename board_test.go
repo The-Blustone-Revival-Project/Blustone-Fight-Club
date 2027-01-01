@@ -11,6 +11,21 @@ import (
 	"testing"
 )
 
+func TestClubMetrics(t *testing.T) {
+	s := &service{}
+	for _, path := range []string{"/healthz", "/rank", "/snapshot"} {
+		method := "POST"
+		if path == "/healthz" {
+			method = "GET"
+		}
+		s.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(method, path, bytes.NewBufferString(`{"Version":"test"}`)))
+	}
+	v := s.metrics.take()
+	if v.Conflicts != 1 || v.Rejected != 1 || v.PeakActive != 1 || s.active.Load() != 0 || s.metrics.take().Conflicts != 0 {
+		t.Fatal(v)
+	}
+}
+
 func TestOrder(t *testing.T) {
 	b := newBoard()
 	rng := rand.New(rand.NewPCG(7, 42))

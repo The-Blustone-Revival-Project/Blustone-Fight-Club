@@ -14,11 +14,14 @@ import (
 	"os/signal"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
 type service struct {
+	metrics clubCounters
+	active  atomic.Int64
 	mu      sync.RWMutex
 	version string
 	b       *board
@@ -44,6 +47,9 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	start, active := time.Now(), s.active.Add(1)
+	resultKind := "rejected"
+	defer func() { s.observe(start, active, r.URL.Path == "/snapshot", resultKind) }()
 	if r.URL.Path == "/snapshot" {
 		v := r.Header.Get("X-Version")
 		if v == "" {
@@ -72,6 +78,7 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.version = v
 		s.b = b
+		resultKind = "snapshot"
 		s.mu.Unlock()
 		w.WriteHeader(204)
 		return
@@ -96,6 +103,7 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	lock.Lock()
 	if s.version != q.Version {
 		lock.Unlock()
+		resultKind = "conflict"
 		w.WriteHeader(409)
 		return
 	}
@@ -108,6 +116,10 @@ func (s *service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.b.root.page(q.Offset, q.Offset+q.Limit, &result.IDs)
 	}
 	lock.Unlock()
+	resultKind = "read"
+	if q.Change != nil {
+		resultKind = "write"
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(result)
 }
@@ -149,7 +161,9 @@ func main() {
 	if err = os.Chmod(path, 0600); err != nil {
 		log.Fatal(err)
 	}
-	srv := http.Server{Handler: &service{}, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: 30 * time.Second, WriteTimeout: 2 * time.Minute, MaxHeaderBytes: 4096}
+	app := &service{}
+	go app.report()
+	srv := http.Server{Handler: app, ReadHeaderTimeout: 3 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: 30 * time.Second, WriteTimeout: 2 * time.Minute, MaxHeaderBytes: 4096}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	go func() { <-ctx.Done(); srv.Close() }()
